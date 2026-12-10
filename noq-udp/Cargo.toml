@@ -33,6 +33,9 @@ tracing = { workspace = true, optional = true }
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 socket2 = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+if-addrs = "0.15"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 

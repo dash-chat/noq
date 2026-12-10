@@ -689,13 +689,23 @@ fn prepare_msg(
         gso::set_segment_size(&mut encoder, segment_size as u16);
     }
 
-    if let Some(ip) = &transmit.src_ip {
+    #[cfg(target_os = "android")]
+    let interface = outgoing_interface::for_transmit(transmit.src_ip, transmit.destination.ip());
+    #[cfg(not(target_os = "android"))]
+    let interface: Option<u32> = None;
+    let src_ip = transmit
+        .src_ip
+        .or(interface.map(|_| match transmit.destination {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        }));
+    if let Some(ip) = &src_ip {
         match ip {
             IpAddr::V4(v4) => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     let pktinfo = libc::in_pktinfo {
-                        ipi_ifindex: 0,
+                        ipi_ifindex: interface.unwrap_or(0) as _,
                         ipi_spec_dst: libc::in_addr {
                             s_addr: u32::from_ne_bytes(v4.octets()),
                         },
@@ -718,7 +728,7 @@ fn prepare_msg(
             #[cfg(not(target_os = "redox"))]
             IpAddr::V6(v6) => {
                 let pktinfo = libc::in6_pktinfo {
-                    ipi6_ifindex: 0,
+                    ipi6_ifindex: interface.unwrap_or(0) as _,
                     ipi6_addr: libc::in6_addr {
                         s6_addr: v6.octets(),
                     },
@@ -971,6 +981,89 @@ pub(crate) fn retry_if_interrupted(mut f: impl FnMut() -> isize) -> io::Result<i
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
+        }
+    }
+}
+
+/// Android sends from a socket bound to no network through the default network,
+/// even to a destination on another interface's link: with mobile data on and a
+/// Wi-Fi without internet, cellular is the default, so datagrams to the Wi-Fi's
+/// LAN leave over cellular and never arrive. Naming the outgoing interface
+/// makes Android route a datagram on its own link instead.
+#[cfg(target_os = "android")]
+mod outgoing_interface {
+    use std::net::IpAddr;
+    use std::sync::RwLock;
+    use std::time::{Duration, Instant};
+
+    struct Interface {
+        ip: IpAddr,
+        prefix_len: u8,
+        index: u32,
+    }
+
+    /// How long a read of the interface list is reused, so sends don't list the
+    /// interfaces for every datagram.
+    const INTERFACES_TTL: Duration = Duration::from_secs(1);
+
+    static INTERFACES: RwLock<Option<(Instant, Vec<Interface>)>> = RwLock::new(None);
+
+    /// The interface a datagram must leave on: for a reply, the one holding its
+    /// source address; otherwise the one whose subnet holds its destination.
+    /// None leaves the choice to the default network.
+    pub(super) fn for_transmit(src: Option<IpAddr>, dst: IpAddr) -> Option<u32> {
+        refresh_interfaces();
+        let interfaces = INTERFACES.read().unwrap();
+        let interfaces = &interfaces.as_ref()?.1;
+        match src {
+            Some(src) => interfaces.iter().find(|i| i.ip == src),
+            None => interfaces
+                .iter()
+                .filter(|i| i.prefix_len > 0 && in_subnet(i.ip, dst, i.prefix_len))
+                .max_by_key(|i| i.prefix_len),
+        }
+        .map(|i| i.index)
+    }
+
+    fn refresh_interfaces() {
+        let fresh = INTERFACES
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(read_at, _)| read_at.elapsed() < INTERFACES_TTL);
+        if fresh {
+            return;
+        }
+        let interfaces = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| !i.is_loopback())
+            .filter_map(|i| {
+                let prefix_len = match &i.addr {
+                    if_addrs::IfAddr::V4(addr) => addr.prefixlen,
+                    if_addrs::IfAddr::V6(addr) => addr.prefixlen,
+                };
+                Some(Interface {
+                    ip: i.ip(),
+                    prefix_len,
+                    index: i.index?,
+                })
+            })
+            .collect();
+        *INTERFACES.write().unwrap() = Some((Instant::now(), interfaces));
+    }
+
+    fn in_subnet(a: IpAddr, b: IpAddr, prefix_len: u8) -> bool {
+        match (a, b) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let mask = u32::MAX.checked_shl(32 - prefix_len as u32).unwrap_or(0);
+                u32::from(a) & mask == u32::from(b) & mask
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let mask = u128::MAX.checked_shl(128 - prefix_len as u32).unwrap_or(0);
+                u128::from(a) & mask == u128::from(b) & mask
+            }
+            _ => false,
         }
     }
 }
